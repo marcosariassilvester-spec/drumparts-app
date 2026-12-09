@@ -1,0 +1,846 @@
+name: Build Drum Parts APK
+# Archivo único: genera el proyecto Android completo y compila el APK.
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Generar proyecto
+        run: |
+          cat > settings.gradle.kts <<'KTEOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "DrumParts"
+          include(":app")
+          KTEOF
+          cat > build.gradle.kts <<'KTEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.20" apply false
+              id("org.jetbrains.kotlin.plugin.compose") version "2.0.20" apply false
+          }
+          KTEOF
+          cat > gradle.properties <<'KTEOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          KTEOF
+          mkdir -p app
+          cat > app/build.gradle.kts <<'KTEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+              id("org.jetbrains.kotlin.plugin.compose")
+          }
+
+          android {
+              namespace = "com.drumparts"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.drumparts"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              buildFeatures { compose = true }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation(platform("androidx.compose:compose-bom:2024.09.00"))
+              implementation("androidx.compose.ui:ui")
+              implementation("androidx.compose.foundation:foundation")
+              implementation("androidx.compose.material3:material3")
+              implementation("androidx.activity:activity-compose:1.9.2")
+          }
+          KTEOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'KTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="Drum Parts"
+                  android:allowBackup="true"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          KTEOF
+          mkdir -p app/src/main/java/com/drumparts
+          cat > app/src/main/java/com/drumparts/MainActivity.kt <<'KTEOF'
+          package com.drumparts
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.media.AudioAttributes
+          import android.media.AudioFormat
+          import android.media.AudioTrack
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.MediaStore
+          import androidx.activity.ComponentActivity
+          import androidx.activity.compose.BackHandler
+          import androidx.activity.compose.setContent
+          import androidx.compose.foundation.*
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.graphics.Color
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.unit.dp
+          import androidx.compose.ui.unit.sp
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+          import kotlin.math.*
+
+          // ───────────── Constantes ─────────────
+          const val SR = 44100
+          const val TR = 5
+          const val MAXSTEPS = 128                      // 4 compases x 32 pasos
+          val SPB_OPTIONS = listOf(8, 12, 16, 32)       // pasos por compás (corcheas, tresillos, semicorcheas, fusas)
+          val VEL = floatArrayOf(0f, 0.35f, 0.65f, 1f)  // 0 vacío, 1 suave, 2 medio, 3 fuerte
+          val TRACK_NAMES = listOf("Kick", "Snare", "Clap", "Hat C", "Hat O")
+          val TRACK_COLORS = listOf(0xFFEF5350, 0xFFFFA726, 0xFFAB47BC, 0xFF26C6DA, 0xFF66BB6A).map { Color(it) }
+          val PAT_COLORS = listOf(0xFF7986CB, 0xFF4DB6AC, 0xFFF06292, 0xFFFFD54F, 0xFFA1887F, 0xFF4FC3F7, 0xFFAED581, 0xFFFF8A65).map { Color(it) }
+
+          fun nextVel(v: Int) = when (v) { 0 -> 3; 3 -> 2; 2 -> 1; else -> 0 }
+          fun clean(s: String) = s.replace("|", " ").replace("\n", " ")
+          fun safe(s: String) = s.replace(Regex("[^A-Za-z0-9_-]"), "_").take(30).ifEmpty { "proyecto" }
+          fun fmtDate(ms: Long): String =
+              java.text.SimpleDateFormat("d MMM yyyy HH:mm", java.util.Locale.getDefault()).format(java.util.Date(ms))
+
+          // ───────────── Síntesis (sin samples externos) ─────────────
+          object Synth {
+              private val rnd = java.util.Random(7)
+              private fun noise() = rnd.nextFloat() * 2f - 1f
+              val gain = floatArrayOf(0.9f, 0.7f, 0.6f, 0.45f, 0.45f)
+              val samples: Array<FloatArray> by lazy {
+                  arrayOf(kick(), snare(), clap(), hat(0.05, 90.0), hat(0.4, 9.0))
+              }
+
+              private fun hp(n: Int, f: (Double) -> Double): FloatArray {
+                  val o = FloatArray(n); var prev = 0f
+                  for (i in 0 until n) {
+                      val x = noise()
+                      o[i] = ((x - prev) * f(i.toDouble() / SR)).toFloat(); prev = x
+                  }
+                  return o
+              }
+
+              private fun kick(): FloatArray {
+                  val n = (SR * 0.5).toInt(); val o = FloatArray(n); var ph = 0.0
+                  for (i in 0 until n) {
+                      val t = i.toDouble() / SR
+                      ph += 2 * PI * (45 + 120 * exp(-t * 30)) / SR
+                      o[i] = (sin(ph) * exp(-t * 6.5)).toFloat()
+                  }
+                  return o
+              }
+
+              private fun snare(): FloatArray {
+                  val n = (SR * 0.25).toInt()
+                  val o = hp(n) { t -> exp(-t * 20) * 0.7 }
+                  for (i in 0 until n) {
+                      val t = i.toDouble() / SR
+                      o[i] += (sin(2 * PI * 185 * t) * exp(-t * 28) * 0.6).toFloat()
+                  }
+                  return o
+              }
+
+              private fun clap(): FloatArray =
+                  hp((SR * 0.3).toInt()) { t ->
+                      val burst = if (t < 0.03) 0.5 + 0.5 * abs(sin(PI * t / 0.01)) else 1.0
+                      exp(-t * 16) * burst * 0.8
+                  }
+
+              private fun hat(len: Double, decay: Double): FloatArray =
+                  hp((SR * len).toInt()) { t -> exp(-t * decay) * 0.9 }
+          }
+
+          // ───────────── Modelo ─────────────
+          class Pattern(name0: String, val colorIdx: Int, bpm0: Int) {
+              var name by mutableStateOf(name0)
+              var bpm by mutableIntStateOf(bpm0)
+              var bars by mutableIntStateOf(1)
+              var spb by mutableIntStateOf(16)
+              val cells = mutableStateListOf<Int>().apply { repeat(TR * MAXSTEPS) { add(0) } }
+              val length get() = bars * spb
+              val color get() = PAT_COLORS[colorIdx % PAT_COLORS.size]
+
+              // cambia la resolución conservando los golpes que caen en la misma posición temporal
+              fun setSpb(n: Int) {
+                  if (n == spb) return
+                  val old = cells.toList()
+                  for (i in cells.indices) cells[i] = 0
+                  for (t in 0 until TR) for (b in 0 until bars) for (s in 0 until spb) {
+                      val v = old[t * MAXSTEPS + b * spb + s]
+                      if (v > 0 && (s * n) % spb == 0) cells[t * MAXSTEPS + b * n + s * n / spb] = v
+                  }
+                  spb = n
+              }
+
+              fun clear() { for (i in cells.indices) cells[i] = 0 }
+          }
+
+          class Clip(pattern0: Pattern, reps0: Int = 1, muted0: Boolean = false) {
+              var pattern by mutableStateOf(pattern0)
+              var reps by mutableIntStateOf(reps0)
+              var muted by mutableStateOf(muted0)
+          }
+
+          class Block(val p: Pattern, val silent: Boolean, val clip: Int)
+          class Mix(val vol: FloatArray, val mute: BooleanArray, val only: Int = -1)
+
+          class Project(val id: String, name0: String, fresh: Boolean = true) {
+              var name by mutableStateOf(name0)
+              val patterns = mutableStateListOf<Pattern>()
+              val timeline = mutableStateListOf<Clip>()
+              val vol = mutableStateListOf(1f, 1f, 1f, 1f, 1f)
+              val mute = mutableStateListOf(false, false, false, false, false)
+              var swing by mutableFloatStateOf(0f)
+              var cur by mutableIntStateOf(0)
+              var counter = 1
+
+              init { if (fresh) addPattern(100) }
+
+              fun addPattern(bpm: Int): Pattern {
+                  val p = Pattern("Patrón $counter", (counter - 1) % PAT_COLORS.size, bpm)
+                  counter++; patterns.add(p); cur = patterns.lastIndex
+                  return p
+              }
+
+              fun addCopy(src: Pattern) {
+                  val p = Pattern("Patrón $counter", (counter - 1) % PAT_COLORS.size, src.bpm)
+                  counter++
+                  p.bars = src.bars; p.spb = src.spb
+                  for (i in src.cells.indices) p.cells[i] = src.cells[i]
+                  patterns.add(p); cur = patterns.lastIndex
+              }
+
+              fun removePattern(i: Int) {
+                  val rem = patterns.removeAt(i)
+                  timeline.removeAll { it.pattern === rem }
+                  cur = cur.coerceIn(0, patterns.lastIndex)
+              }
+
+              fun mix(only: Int = -1) = Mix(vol.toFloatArray(), mute.toBooleanArray(), only)
+
+              fun blocks(): List<Block> {
+                  val out = ArrayList<Block>()
+                  timeline.forEachIndexed { i, c -> repeat(c.reps) { out.add(Block(c.pattern, c.muted, i)) } }
+                  return out
+              }
+
+              fun serialize(): String {
+                  val sb = StringBuilder()
+                  sb.append("N|").append(clean(name)).append('\n')
+                  sb.append("W|").append(swing).append('|').append(counter).append('\n')
+                  sb.append("T|").append(vol.joinToString(",")).append('|')
+                      .append(mute.joinToString(",") { if (it) "1" else "0" }).append('\n')
+                  for (p in patterns) {
+                      sb.append("P|").append(clean(p.name)).append('|').append(p.colorIdx).append('|')
+                          .append(p.bars).append('|').append(p.spb).append('|').append(p.bpm).append('|')
+                      for (c in p.cells) sb.append(c)
+                      sb.append('\n')
+                  }
+                  for (c in timeline)
+                      sb.append("C|").append(patterns.indexOf(c.pattern)).append('|').append(c.reps).append('|')
+                          .append(if (c.muted) 1 else 0).append('\n')
+                  return sb.toString()
+              }
+          }
+
+          fun parseProject(id: String, text: String): Project? {
+              try {
+                  val pj = Project(id, "Proyecto", fresh = false)
+                  for (l in text.split("\n")) {
+                      val f = l.split("|")
+                      when (f[0]) {
+                          "N" -> pj.name = f[1]
+                          "W" -> { pj.swing = f[1].toFloat(); pj.counter = f[2].toInt() }
+                          "T" -> {
+                              f[1].split(",").forEachIndexed { i, v -> if (i < TR) pj.vol[i] = v.toFloat() }
+                              f[2].split(",").forEachIndexed { i, v -> if (i < TR) pj.mute[i] = (v == "1") }
+                          }
+                          "P" -> {
+                              val p = Pattern(f[1], f[2].toInt(), f[5].toInt())
+                              p.bars = f[3].toInt(); p.spb = f[4].toInt()
+                              f[6].forEachIndexed { i, ch -> if (i < p.cells.size) p.cells[i] = ch - '0' }
+                              pj.patterns.add(p)
+                          }
+                          "C" -> pj.patterns.getOrNull(f[1].toInt())?.let { pj.timeline.add(Clip(it, f[2].toInt(), f[3] == "1")) }
+                      }
+                  }
+                  return if (pj.patterns.isEmpty()) null else pj
+              } catch (e: Exception) {
+                  return null
+              }
+          }
+
+          class Meta(val id: String, val name: String, val modified: Long)
+
+          object Store {
+              private fun dir(ctx: Context) = File(ctx.filesDir, "projects").apply { mkdirs() }
+              fun save(ctx: Context, pj: Project) { File(dir(ctx), "${pj.id}.txt").writeText(pj.serialize()) }
+              fun load(ctx: Context, id: String): Project? {
+                  val f = File(dir(ctx), "$id.txt")
+                  return if (f.exists()) parseProject(id, f.readText()) else null
+              }
+              fun delete(ctx: Context, id: String) { File(dir(ctx), "$id.txt").delete() }
+              fun list(ctx: Context): List<Meta> =
+                  (dir(ctx).listFiles()?.toList() ?: emptyList())
+                      .filter { it.extension == "txt" }
+                      .map { f ->
+                          val n = f.useLines { ls -> ls.firstOrNull { it.startsWith("N|") }?.drop(2) } ?: "Sin nombre"
+                          Meta(f.nameWithoutExtension, n, f.lastModified())
+                      }
+                      .sortedByDescending { it.modified }
+          }
+
+          class Play {
+              var mode by mutableIntStateOf(0)   // 0 parado, 1 patrón, 2 línea de orden
+              var step by mutableIntStateOf(-1)
+              var seq by mutableIntStateOf(-1)
+          }
+
+          // ───────────── Motor de audio ─────────────
+          class Mixer {
+              private class V(val t: Int, val g: Float) { var p = 0 }
+              private val vs = ArrayList<V>()
+              fun trigger(t: Int, g: Float) {
+                  if (t == 3) vs.removeAll { it.t == 4 }   // choke: hat cerrado corta al abierto
+                  vs.add(V(t, g))
+              }
+              fun mix(out: FloatArray, off: Int, len: Int) {
+                  val iter = vs.iterator()
+                  while (iter.hasNext()) {
+                      val v = iter.next(); val s = Synth.samples[v.t]; val g = Synth.gain[v.t] * v.g
+                      var i = 0
+                      while (i < len && v.p < s.size) { out[off + i] += s[v.p] * g; v.p++; i++ }
+                      if (v.p >= s.size) iter.remove()
+                  }
+              }
+          }
+
+          // Un compás = 4 tiempos. Swing estilo MPC (no aplica a tresillos).
+          fun stepLen(bpm: Int, swing: Float, spb: Int, step: Int): Int {
+              val base = SR * 60.0 / bpm * 4 / spb
+              val k = if (spb == 12) 0f else swing
+              return (base * (if (step % 2 == 0) 1 + k else 1 - k)).toInt()
+          }
+
+          fun softClip(x: Float): Short = (tanh(x.toDouble()) * 32000).toInt().toShort()
+
+          fun Pattern.hit(m: Mixer, s: Int, x: Mix) {
+              for (t in 0 until TR) {
+                  if (x.only >= 0 && t != x.only) continue
+                  if (x.only < 0 && x.mute[t]) continue
+                  val v = cells[t * MAXSTEPS + s]
+                  if (v > 0) m.trigger(t, VEL[v] * x.vol[t])
+              }
+          }
+
+          class Engine {
+              @Volatile var seqIdx = -1
+              @Volatile var step = 0
+              @Volatile private var gen = 0
+
+              fun start(src: () -> List<Block>, pj: Project) {
+                  val my = ++gen
+                  val th = Thread {
+                      val minBuf = AudioTrack.getMinBufferSize(SR, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                      val at = AudioTrack.Builder()
+                          .setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_MEDIA)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+                          )
+                          .setAudioFormat(
+                              AudioFormat.Builder().setSampleRate(SR)
+                                  .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                  .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build()
+                          )
+                          .setBufferSizeInBytes(max(minBuf, 4096) * 2)
+                          .setTransferMode(AudioTrack.MODE_STREAM).build()
+                      at.play()
+                      val m = Mixer()
+                      var buf = FloatArray(SR); var pcm = ShortArray(SR)
+                      try {
+                          while (gen == my) {
+                              val seq = src()
+                              if (seq.isEmpty()) { Thread.sleep(50); continue }
+                              for ((i, b) in seq.withIndex()) {
+                                  val p = b.p
+                                  var s = 0
+                                  while (gen == my && s < p.length) {
+                                      seqIdx = i; step = s
+                                      val len = stepLen(p.bpm, pj.swing, p.spb, s)
+                                      if (buf.size < len) { buf = FloatArray(len); pcm = ShortArray(len) }
+                                      java.util.Arrays.fill(buf, 0, len, 0f)
+                                      if (!b.silent) p.hit(m, s, pj.mix())
+                                      m.mix(buf, 0, len)
+                                      for (k in 0 until len) pcm[k] = softClip(buf[k])
+                                      at.write(pcm, 0, len)
+                                      s++
+                                  }
+                              }
+                          }
+                      } finally {
+                          at.stop(); at.release()
+                      }
+                  }
+                  th.isDaemon = true
+                  th.start()
+              }
+
+              fun stop() { gen++; seqIdx = -1 }
+          }
+
+          // ───────────── Render offline + WAV ─────────────
+          fun render(seq: List<Block>, loops: Int, swing: Float, wrap: Boolean, x: Mix): ShortArray {
+              var total = 0
+              repeat(loops) { for (b in seq) for (s in 0 until b.p.length) total += stepLen(b.p.bpm, swing, b.p.spb, s) }
+              val tail = (SR * 0.8).toInt()
+              val buf = FloatArray(total + tail)
+              val m = Mixer(); var pos = 0
+              repeat(loops) {
+                  for (b in seq) for (s in 0 until b.p.length) {
+                      val len = stepLen(b.p.bpm, swing, b.p.spb, s)
+                      if (!b.silent) b.p.hit(m, s, x)
+                      m.mix(buf, pos, len); pos += len
+                  }
+              }
+              m.mix(buf, pos, tail)
+              // loop perfecto: la cola que sobra al final se suma al inicio
+              if (wrap) for (i in 0 until min(tail, total)) buf[i] += buf[total + i]
+              val n = if (wrap) total else total + tail
+              return ShortArray(n) { softClip(buf[it]) }
+          }
+
+          fun wavBytes(pcm: ShortArray): ByteArray {
+              val dl = pcm.size * 2
+              val b = ByteBuffer.allocate(44 + dl).order(ByteOrder.LITTLE_ENDIAN)
+              b.put("RIFF".toByteArray()); b.putInt(36 + dl); b.put("WAVE".toByteArray())
+              b.put("fmt ".toByteArray()); b.putInt(16); b.putShort(1); b.putShort(1)
+              b.putInt(SR); b.putInt(SR * 2); b.putShort(2); b.putShort(16)
+              b.put("data".toByteArray()); b.putInt(dl)
+              for (s in pcm) b.putShort(s)
+              return b.array()
+          }
+
+          fun saveWav(ctx: Context, name: String, pcm: ShortArray) {
+              val cv = ContentValues().apply {
+                  put(MediaStore.MediaColumns.DISPLAY_NAME, "$name.wav")
+                  put(MediaStore.MediaColumns.MIME_TYPE, "audio/wav")
+                  put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/DrumParts")
+              }
+              val uri = ctx.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                  ?: error("No se pudo crear el archivo")
+              ctx.contentResolver.openOutputStream(uri)!!.use { it.write(wavBytes(pcm)) }
+          }
+
+          suspend fun doExport(ctx: Context, pj: Project, seq: List<Block>, kind: String, loops: Int, wrap: Boolean, stems: Boolean): String =
+              withContext(Dispatchers.Default) {
+                  try {
+                      if (seq.isEmpty()) return@withContext "Nada que exportar"
+                      val bpms = seq.map { it.p.bpm }.distinct()
+                      val base = "${safe(pj.name)}_${kind}_${if (bpms.size == 1) "${bpms[0]}bpm" else "mix"}_${System.currentTimeMillis() / 1000}"
+                      val jobs = if (stems) (0 until TR).toList() else listOf(-1)
+                      var saved = 0
+                      for (t in jobs) {
+                          val pcm = render(seq, loops, pj.swing, wrap, pj.mix(t))
+                          if (t >= 0 && pcm.all { it.toInt() == 0 }) continue
+                          saveWav(ctx, if (t >= 0) base + "_" + TRACK_NAMES[t].replace(" ", "") else base, pcm)
+                          saved++
+                      }
+                      if (saved == 0) "Sin sonido que exportar" else "Guardado en Download/DrumParts ($saved archivo${if (saved > 1) "s" else ""})"
+                  } catch (e: Exception) {
+                      "Error: ${e.message}"
+                  }
+              }
+
+          // ───────────── UI ─────────────
+          class MainActivity : ComponentActivity() {
+              private val engine = Engine()
+              private val play = Play()
+              private var open by mutableStateOf<Project?>(null)
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContent {
+                      MaterialTheme(colorScheme = darkColorScheme()) {
+                          Surface(Modifier.fillMaxSize()) {
+                              val pj = open
+                              if (pj == null) ProjectList { open = it }
+                              else Editor(pj, engine, play) {
+                                  Store.save(this@MainActivity, pj)
+                                  engine.stop(); play.mode = 0
+                                  open = null
+                              }
+                          }
+                      }
+                  }
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  engine.stop(); play.mode = 0
+                  open?.let { Store.save(this, it) }
+              }
+          }
+
+          @Composable
+          fun NameDialog(title: String, initial: String, onOk: (String) -> Unit, onDismiss: () -> Unit) {
+              var t by remember { mutableStateOf(initial) }
+              AlertDialog(
+                  onDismissRequest = onDismiss,
+                  title = { Text(title) },
+                  text = { OutlinedTextField(t, { t = it }, singleLine = true) },
+                  confirmButton = { TextButton({ if (t.isNotBlank()) onOk(t.trim()) }) { Text("OK") } },
+                  dismissButton = { TextButton(onDismiss) { Text("Cancelar") } }
+              )
+          }
+
+          @Composable
+          fun ProjectList(onOpen: (Project) -> Unit) {
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+              var metas by remember { mutableStateOf(Store.list(ctx)) }
+              var msg by remember { mutableStateOf("") }
+              var renaming by remember { mutableStateOf<Meta?>(null) }
+              var deleting by remember { mutableStateOf<Meta?>(null) }
+              fun refresh() { metas = Store.list(ctx) }
+
+              fun runExport(m: Meta, stems: Boolean) {
+                  scope.launch {
+                      msg = "Renderizando ${m.name}…"
+                      val pj = Store.load(ctx, m.id)
+                      msg = if (pj == null) "No se pudo abrir el proyecto"
+                      else if (pj.timeline.isEmpty()) "“${pj.name}” no tiene línea de orden: ábrelo y añade patrones"
+                      else doExport(ctx, pj, pj.blocks(), "timeline", 1, false, stems)
+                  }
+              }
+
+              Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                  Text("Drum Parts", fontSize = 22.sp)
+                  Button({
+                      val pj = Project("p${System.currentTimeMillis()}", "Proyecto ${metas.size + 1}")
+                      Store.save(ctx, pj); onOpen(pj)
+                  }, Modifier.fillMaxWidth()) { Text("+ Nuevo proyecto") }
+                  if (metas.isEmpty()) Text("Aún no hay proyectos.", fontSize = 13.sp)
+                  LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      items(metas, key = { it.id }) { m ->
+                          var menu by remember { mutableStateOf(false) }
+                          Card(Modifier.fillMaxWidth()) {
+                              Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                  Text(m.name, fontSize = 16.sp)
+                                  Text(fmtDate(m.modified), fontSize = 11.sp)
+                                  Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                      Button({ Store.load(ctx, m.id)?.let(onOpen) }) { Text("Abrir") }
+                                      FilledTonalButton({ runExport(m, false) }) { Text("WAV") }
+                                      FilledTonalButton({ runExport(m, true) }) { Text("Stems") }
+                                      Box {
+                                          TextButton({ menu = true }) { Text("⋯") }
+                                          DropdownMenu(menu, { menu = false }) {
+                                              DropdownMenuItem({ Text("Renombrar") }, { menu = false; renaming = m })
+                                              DropdownMenuItem({ Text("Duplicar") }, {
+                                                  menu = false
+                                                  Store.load(ctx, m.id)?.let { p ->
+                                                      val c = parseProject("p${System.currentTimeMillis()}", p.serialize())
+                                                      if (c != null) { c.name = p.name + " (copia)"; Store.save(ctx, c) }
+                                                  }
+                                                  refresh()
+                                              })
+                                              DropdownMenuItem({ Text("Borrar") }, { menu = false; deleting = m })
+                                          }
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                  }
+                  if (msg.isNotEmpty()) Text(msg, fontSize = 12.sp)
+              }
+
+              renaming?.let { m ->
+                  NameDialog("Renombrar proyecto", m.name, { n ->
+                      Store.load(ctx, m.id)?.let { it.name = n; Store.save(ctx, it) }
+                      renaming = null; refresh()
+                  }, { renaming = null })
+              }
+              deleting?.let { m ->
+                  AlertDialog(
+                      onDismissRequest = { deleting = null },
+                      title = { Text("¿Borrar “${m.name}”?") },
+                      confirmButton = { TextButton({ Store.delete(ctx, m.id); deleting = null; refresh() }) { Text("Borrar") } },
+                      dismissButton = { TextButton({ deleting = null }) { Text("Cancelar") } }
+                  )
+              }
+          }
+
+          @Composable
+          fun RowScope.Cell(v: Int, color: Color, strong: Boolean, now: Boolean, onClick: () -> Unit) {
+              val shape = RoundedCornerShape(3.dp)
+              val bg = when (v) {
+                  3 -> color
+                  2 -> color.copy(alpha = 0.65f)
+                  1 -> color.copy(alpha = 0.35f)
+                  else -> if (strong) Color(0xFF3A3F4B) else Color(0xFF2A2E37)
+              }
+              Box(
+                  Modifier.weight(1f).height(30.dp).background(bg, shape)
+                      .then(if (now) Modifier.border(2.dp, Color.White, shape) else Modifier)
+                      .clickable(onClick = onClick)
+              )
+          }
+
+          @Composable
+          fun GridEditor(pat: Pattern, pj: Project, play: Play) {
+              val lines = max(1, pat.spb / 16)
+              val perLine = min(pat.spb, 16)
+              val beat = pat.spb / 4
+              val nowStep = play.step
+              val livePat = if (play.mode == 2) pj.blocks().getOrNull(play.seq)?.p else null
+              val showHead = play.mode == 1 || (play.mode == 2 && livePat === pat)
+              Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                  for (b in 0 until pat.bars) for (h in 0 until lines) {
+                      Text("Compás ${b + 1}" + (if (lines > 1) " · parte ${h + 1}" else ""), fontSize = 12.sp)
+                      for (t in 0 until TR) {
+                          Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+                              Text(TRACK_NAMES[t], fontSize = 11.sp, modifier = Modifier.width(40.dp))
+                              for (k in 0 until perLine) {
+                                  val s = h * 16 + k
+                                  val g = b * pat.spb + s
+                                  val idx = t * MAXSTEPS + g
+                                  Cell(pat.cells[idx], TRACK_COLORS[t], (s / beat) % 2 == 0, showHead && nowStep == g) {
+                                      pat.cells[idx] = nextVel(pat.cells[idx])
+                                  }
+                              }
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun Timeline(pj: Project, pat: Pattern, play: Play) {
+              var sel by remember { mutableIntStateOf(0) }
+              val liveClip = if (play.mode == 2) (pj.blocks().getOrNull(play.seq)?.clip ?: -1) else -1
+              val totalBars = pj.timeline.sumOf { it.pattern.bars * it.reps }
+              val secs = pj.timeline.sumOf { it.pattern.bars * it.reps * 240.0 / it.pattern.bpm }
+              val c = pj.timeline.getOrNull(sel)
+
+              fun swap(a: Int, b: Int) {
+                  if (a in pj.timeline.indices && b in pj.timeline.indices) {
+                      val x = pj.timeline[a]; pj.timeline[a] = pj.timeline[b]; pj.timeline[b] = x; sel = b
+                  }
+              }
+
+              Text("Orden final · $totalBars compases · ${secs.roundToInt()} s", fontSize = 16.sp)
+              if (pj.timeline.isEmpty()) Text("Vacía. Elige un patrón arriba y pulsa “+ Añadir”.", fontSize = 12.sp)
+              Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                  pj.timeline.forEachIndexed { i, clip ->
+                      val shape = RoundedCornerShape(8.dp)
+                      val border = if (i == liveClip) Modifier.border(3.dp, Color.White, shape)
+                      else if (i == sel) Modifier.border(2.dp, Color(0xFFFFEB3B), shape) else Modifier
+                      val txt = if (clip.muted) Color.White else Color.Black
+                      Column(
+                          Modifier.background(clip.pattern.color.copy(alpha = if (clip.muted) 0.25f else 0.95f), shape)
+                              .then(border).clickable { sel = i }.padding(horizontal = 10.dp, vertical = 6.dp)
+                      ) {
+                          Text("${i + 1}. ${clip.pattern.name}", fontSize = 12.sp, color = txt)
+                          Text("×${clip.reps} · ${clip.pattern.bars * clip.reps}c" + (if (clip.muted) " · mute" else ""), fontSize = 11.sp, color = txt)
+                      }
+                  }
+              }
+              Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                  OutlinedButton({ pj.timeline.add(Clip(pat)); sel = pj.timeline.lastIndex }) { Text("+ Añadir") }
+                  if (c != null) {
+                      OutlinedButton({ if (c.reps > 1) c.reps-- }) { Text("×−") }
+                      OutlinedButton({ if (c.reps < 16) c.reps++ }) { Text("×+") }
+                      OutlinedButton({ swap(sel, sel - 1) }) { Text("◀") }
+                      OutlinedButton({ swap(sel, sel + 1) }) { Text("▶") }
+                      OutlinedButton({ pj.timeline.add(sel + 1, Clip(c.pattern, c.reps, c.muted)); sel++ }) { Text("Duplicar") }
+                      OutlinedButton({ c.muted = !c.muted }) { Text(if (c.muted) "Activar" else "Mute") }
+                      OutlinedButton({ c.pattern = pat }) { Text("Cambiar por actual") }
+                      OutlinedButton({
+                          pj.timeline.removeAt(sel)
+                          sel = sel.coerceAtMost(pj.timeline.lastIndex).coerceAtLeast(0)
+                      }) { Text("✕") }
+                  }
+              }
+          }
+
+          @Composable
+          fun Editor(pj: Project, eng: Engine, play: Play, onBack: () -> Unit) {
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+              var loops by remember { mutableIntStateOf(1) }
+              var wrap by remember { mutableStateOf(true) }
+              var stems by remember { mutableStateOf(false) }
+              var showMix by remember { mutableStateOf(false) }
+              var msg by remember { mutableStateOf("") }
+              var renameProj by remember { mutableStateOf(false) }
+              var renamePat by remember { mutableStateOf(false) }
+
+              BackHandler { onBack() }
+              LaunchedEffect(Unit) { while (true) { delay(5000); Store.save(ctx, pj) } }
+              LaunchedEffect(play.mode) {
+                  while (play.mode != 0) { play.step = eng.step; play.seq = eng.seqIdx; delay(30) }
+                  play.step = -1; play.seq = -1
+              }
+
+              val pat = pj.patterns[pj.cur.coerceIn(0, pj.patterns.lastIndex)]
+
+              fun startPlay(m: Int) {
+                  if (play.mode == m) { eng.stop(); play.mode = 0; return }
+                  eng.stop(); play.mode = m
+                  val src: () -> List<Block> =
+                      if (m == 1) ({ listOf(Block(pj.patterns[pj.cur.coerceIn(0, pj.patterns.lastIndex)], false, 0)) })
+                      else ({ pj.blocks() })
+                  eng.start(src, pj)
+              }
+
+              fun export(seq: List<Block>, kind: String) {
+                  scope.launch {
+                      msg = "Renderizando…"
+                      msg = doExport(ctx, pj, seq, kind, loops, wrap, stems)
+                  }
+              }
+
+              Column(
+                  Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(8.dp)
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      TextButton({ onBack() }) { Text("‹ Proyectos") }
+                      TextButton({ renameProj = true }) { Text(pj.name + " ✎") }
+                  }
+
+                  // Transporte
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Button({ startPlay(1) }, Modifier.weight(1f)) { Text(if (play.mode == 1) "■ Patrón" else "▶ Patrón") }
+                      FilledTonalButton({ startPlay(2) }, Modifier.weight(1f)) { Text(if (play.mode == 2) "■ Orden final" else "▶ Orden final") }
+                  }
+                  Text("Swing ${((1 + pj.swing) / 2 * 100).roundToInt()}%", fontSize = 13.sp)
+                  Slider(pj.swing, { pj.swing = it }, valueRange = 0f..0.33f)
+                  TextButton({ showMix = !showMix }) { Text(if (showMix) "Mezcla ▴" else "Mezcla ▾") }
+                  if (showMix) for (t in 0 until TR) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text(TRACK_NAMES[t], fontSize = 12.sp, color = TRACK_COLORS[t], modifier = Modifier.width(48.dp))
+                          Slider(pj.vol[t], { pj.vol[t] = it }, Modifier.weight(1f), valueRange = 0f..1f)
+                          FilterChip(pj.mute[t], { pj.mute[t] = !pj.mute[t] }, { Text("M") })
+                      }
+                  }
+
+                  // Patrones
+                  HorizontalDivider()
+                  Text("Patrones", fontSize = 16.sp)
+                  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      pj.patterns.forEachIndexed { i, p ->
+                          FilterChip(
+                              selected = i == pj.cur, onClick = { pj.cur = i }, label = { Text(p.name) },
+                              colors = FilterChipDefaults.filterChipColors(
+                                  containerColor = p.color.copy(alpha = 0.25f), selectedContainerColor = p.color,
+                                  selectedLabelColor = Color.Black
+                              )
+                          )
+                      }
+                  }
+                  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                      OutlinedButton({ pj.addPattern(pat.bpm) }) { Text("+ Nuevo") }
+                      OutlinedButton({ pj.addCopy(pat) }) { Text("Duplicar") }
+                      OutlinedButton({ renamePat = true }) { Text("Renombrar") }
+                      OutlinedButton({ pat.clear() }) { Text("Limpiar") }
+                      if (pj.patterns.size > 1) OutlinedButton({ pj.removePattern(pj.cur.coerceIn(0, pj.patterns.lastIndex)) }) { Text("Borrar") }
+                  }
+
+                  // Parámetros del patrón
+                  Text("Tempo ${pat.bpm} BPM", fontSize = 13.sp)
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      TextButton({ if (pat.bpm > 60) pat.bpm-- }) { Text("−") }
+                      Slider(pat.bpm.toFloat(), { pat.bpm = it.roundToInt() }, Modifier.weight(1f), valueRange = 60f..200f)
+                      TextButton({ if (pat.bpm < 200) pat.bpm++ }) { Text("+") }
+                  }
+                  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("Pasos/compás", fontSize = 13.sp)
+                      for (n in SPB_OPTIONS) FilterChip(pat.spb == n, { pat.setSpb(n) }, { Text(if (n == 12) "12 tres." else "$n") })
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Text("Compases: ${pat.bars}", fontSize = 13.sp, modifier = Modifier.weight(1f))
+                      OutlinedButton({ if (pat.bars > 1) pat.bars-- }) { Text("−") }
+                      OutlinedButton({ if (pat.bars < 4) pat.bars++ }) { Text("+") }
+                  }
+                  Text("Toca una celda: fuerte → medio → suave → vacío", fontSize = 11.sp)
+                  GridEditor(pat, pj, play)
+
+                  // Línea de orden final
+                  HorizontalDivider()
+                  Timeline(pj, pat, play)
+
+                  // Exportar
+                  HorizontalDivider()
+                  Text("Exportar WAV (44.1 kHz, 16 bit, mono)", fontSize = 16.sp)
+                  Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                      Text("Repetir", fontSize = 13.sp)
+                      for (n in listOf(1, 2, 4, 8)) FilterChip(loops == n, { loops = n }, { Text("×$n") })
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Switch(wrap, { wrap = it }); Spacer(Modifier.width(8.dp))
+                      Text("Loop perfecto (cola al inicio)", fontSize = 13.sp)
+                  }
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Switch(stems, { stems = it }); Spacer(Modifier.width(8.dp))
+                      Text("Stems: un archivo por pista", fontSize = 13.sp)
+                  }
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Button({ export(listOf(Block(pat, false, 0)), "patron") }, Modifier.weight(1f)) { Text("Patrón") }
+                      Button({ export(pj.blocks(), "orden") }, Modifier.weight(1f)) { Text("Orden final") }
+                  }
+                  if (msg.isNotEmpty()) Text(msg, fontSize = 12.sp)
+                  Spacer(Modifier.height(24.dp))
+              }
+
+              if (renameProj) NameDialog("Nombre del proyecto", pj.name, { pj.name = it; renameProj = false }, { renameProj = false })
+              if (renamePat) NameDialog("Nombre del patrón", pat.name, { pat.name = it; renamePat = false }, { renamePat = false })
+          }
+          KTEOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DrumParts-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
